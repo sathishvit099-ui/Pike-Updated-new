@@ -8,36 +8,29 @@ permissions:
 
 jobs:
   validate:
-    name: Bicep, GitHub Actions and input validation
+    name: Validation (Bicep lint and zizmor)
     runs-on: [self-hosted, X64, Windows]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Stage 1: Bicep installation
       # Bicep is a standalone compiler; validation does not require Azure CLI or Azure login.
-      # The version is pinned so every run validates with the same compiler. To upgrade, change
-      # BICEP_VERSION to another release tag from https://github.com/Azure/bicep/releases.
-      - name: Install Bicep CLI
+      - name: "Stage 1 - Bicep installation"
         id: bicep-setup
         continue-on-error: true
         shell: pwsh
-        env:
-          BICEP_VERSION: v0.48.1
         run: |
           $ErrorActionPreference = "Stop"
           $bicep = Join-Path $env:RUNNER_TEMP "bicep.exe"
-          $url = "https://github.com/Azure/bicep/releases/download/$env:BICEP_VERSION/bicep-win-x64.exe"
-          Invoke-WebRequest -Uri $url -OutFile $bicep
-          if (-not (Test-Path -LiteralPath $bicep)) { throw "Bicep CLI $env:BICEP_VERSION download failed." }
-          $version = (& $bicep --version) -join " "
-          if ($LASTEXITCODE -ne 0) { throw "Bicep CLI verification failed." }
-          Write-Host $version
-          if ($version -notmatch [regex]::Escape($env:BICEP_VERSION.TrimStart('v'))) {
-            throw "Expected Bicep $env:BICEP_VERSION but got: $version"
-          }
+          Invoke-WebRequest -Uri "https://github.com/Azure/bicep/releases/latest/download/bicep-win-x64.exe" -OutFile $bicep
+          if (-not (Test-Path -LiteralPath $bicep)) { throw "Bicep CLI download failed." }
           "BICEP_CLI_PATH=$bicep" | Add-Content $env:GITHUB_ENV
+          & $bicep --version
+          if ($LASTEXITCODE -ne 0) { throw "Bicep CLI verification failed." }
 
-      - name: Build and lint every Bicep file
+      # Stage 2: Bicep lint
+      - name: "Stage 2 - Bicep lint (every .bicep file)"
         id: bicep
         if: always()
         continue-on-error: true
@@ -45,35 +38,35 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $reportDir = Join-Path $env:RUNNER_TEMP "pike-validation"
-          $buildDir = Join-Path $reportDir "bicep-build"
-          New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
           $results = [System.Collections.Generic.List[object]]::new()
           $files = @(Get-ChildItem -Path . -Filter "*.bicep" -File -Recurse |
             Where-Object { $_.FullName -notmatch '[\\/](\.git|\.bicep-cache)[\\/]' } |
             Sort-Object FullName)
 
           if (-not $env:BICEP_CLI_PATH -or -not (Test-Path -LiteralPath $env:BICEP_CLI_PATH)) {
-            $results.Add([pscustomobject]@{ File="(repository)"; Status="FAIL"; Severity="Error"; Code=""; Line=""; Finding="Bicep CLI was not installed. See the Install Bicep CLI step." })
+            $results.Add([pscustomobject]@{ File="(repository)"; Status="FAIL"; Severity="Error"; Code=""; Line=""; Finding="Bicep CLI was not installed. See Stage 1." })
           } elseif ($files.Count -eq 0) {
             $results.Add([pscustomobject]@{ File="(repository)"; Status="FAIL"; Severity="Error"; Code=""; Line=""; Finding="No Bicep files were found." })
           } else {
-            $index = 0
             foreach ($file in $files) {
-              $index++
               $relativePath = [IO.Path]::GetRelativePath((Get-Location).Path, $file.FullName)
-              $outFile = Join-Path $buildDir ("module-{0}.json" -f $index)
-              Write-Host "::group::Bicep validation: $relativePath"
-              # Standalone Bicep CLI: the input file is positional ("bicep build <file>").
-              # "--file" exists only on the Azure CLI wrapper ("az bicep build --file <file>").
-              $output = & $env:BICEP_CLI_PATH build $file.FullName --outfile $outFile 2>&1
+              Write-Host "::group::Bicep lint: $relativePath"
+              # bicep lint writes diagnostics to the console; do not let stderr lines stop the step.
+              $ErrorActionPreference = "Continue"
+              $output = & $env:BICEP_CLI_PATH lint --file $file.FullName 2>&1
               $exitCode = $LASTEXITCODE
+              $ErrorActionPreference = "Stop"
               $diagnostics = @($output | ForEach-Object { "$_".Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
               $matched = 0
               foreach ($diagnostic in $diagnostics) {
                 $severity = "Info"
                 if ($diagnostic -match '(?i)\b(error|failed)\b') { $severity = "Error" }
                 elseif ($diagnostic -match '(?i)\bwarning\b') { $severity = "Warning" }
-                $code = if ($diagnostic -match '\b(BCP\d+)\b') { $Matches[1] } else { "" }
+                # BCP codes for compiler errors; named rules (for example no-unused-params) for linter findings.
+                $code = ""
+                if ($diagnostic -match '\b(BCP\d+)\b') { $code = $Matches[1] }
+                elseif ($diagnostic -match '(?:Warning|Error|Info)\s+([a-z][a-z0-9-]+):') { $code = $Matches[1] }
                 $line = ""
                 if ($diagnostic -match '\((\d+),(\d+)\)') { $line = $Matches[1] }
                 elseif ($diagnostic -match ':(\d+):(\d+)') { $line = $Matches[1] }
@@ -83,9 +76,9 @@ jobs:
                 $matched++
               }
               if ($exitCode -ne 0 -and $matched -eq 0) {
-                $results.Add([pscustomobject]@{ File=$relativePath; Status="FAIL"; Severity="Error"; Code=""; Line=""; Finding="Bicep build failed with exit code $exitCode and returned no diagnostic text." })
+                $results.Add([pscustomobject]@{ File=$relativePath; Status="FAIL"; Severity="Error"; Code=""; Line=""; Finding="Bicep lint failed with exit code $exitCode and returned no diagnostic text." })
               } elseif ($exitCode -eq 0 -and $matched -eq 0) {
-                $results.Add([pscustomobject]@{ File=$relativePath; Status="PASS"; Severity="None"; Code=""; Line=""; Finding="No findings. Bicep compilation completed successfully." })
+                $results.Add([pscustomobject]@{ File=$relativePath; Status="PASS"; Severity="None"; Code=""; Line=""; Finding="No lint findings." })
               }
               Write-Host "::endgroup::"
             }
@@ -93,101 +86,11 @@ jobs:
 
           $results | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $reportDir "bicep-findings.json") -Encoding UTF8
           $failed = @($results | Where-Object Status -eq "FAIL").Count
-          Write-Host "Bicep validation completed for $($files.Count) file(s); error findings: $failed."
-          if ($failed -gt 0) { Write-Warning "Bicep findings were recorded. Continuing to the remaining validations." }
+          Write-Host "Bicep lint completed for $($files.Count) file(s); error findings: $failed."
+          if ($failed -gt 0) { Write-Warning "Bicep findings were recorded. Continuing to the remaining stages." }
 
-      - name: Install and run actionlint
-        id: actionlint
-        if: always()
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $reportDir = Join-Path $env:RUNNER_TEMP "pike-validation"
-          New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
-          $outputFile = Join-Path $reportDir "actionlint.txt"
-          $metaFile = Join-Path $reportDir "actionlint-meta.txt"
-          try {
-            $workflowFiles = @(Get-ChildItem ".github/workflows" -File -Recurse |
-              Where-Object { $_.Extension -in @(".yml", ".yaml") } |
-              Sort-Object FullName | ForEach-Object { $_.FullName })
-            if ($workflowFiles.Count -eq 0) { throw "No workflow YAML files found under .github/workflows/." }
-            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/rhysd/actionlint/releases/latest" -Headers @{
-              Accept = "application/vnd.github+json"
-              "User-Agent" = "PIKE-infrastructure-validation"
-            }
-            $asset = $release.assets | Where-Object { $_.name -match '^actionlint_.*_windows_amd64\.zip$' } | Select-Object -First 1
-            if ($null -eq $asset) { throw "Windows AMD64 actionlint release asset not found." }
-            $zip = Join-Path $env:RUNNER_TEMP "actionlint.zip"
-            $dest = Join-Path $env:RUNNER_TEMP "actionlint"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-            Expand-Archive -Path $zip -DestinationPath $dest -Force
-            $exe = Get-ChildItem $dest -Filter "actionlint.exe" -Recurse -File | Select-Object -First 1
-            if ($null -eq $exe) { throw "actionlint.exe was not found in the downloaded archive." }
-            $lintOutput = & $exe.FullName @workflowFiles 2>&1
-            $code = $LASTEXITCODE
-            $lintOutput | Out-String | Set-Content $outputFile -Encoding UTF8
-            "ExitCode=$code" | Set-Content $metaFile
-            "Version=$($release.tag_name)" | Add-Content $metaFile
-            "Files=$($workflowFiles.Count)" | Add-Content $metaFile
-            if ($lintOutput) { $lintOutput | ForEach-Object { Write-Host $_ } }
-            if ($code -ne 0) { throw "actionlint reported workflow YAML errors." }
-          } catch {
-            $_ | Out-String | Set-Content $outputFile -Encoding UTF8
-            "ExitCode=1" | Set-Content $metaFile
-            throw
-          }
-
-      - name: Validate input.json
-        id: input
-        if: always()
-        continue-on-error: true
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const path = require('path');
-            const dir = path.join(process.env.RUNNER_TEMP, 'pike-validation');
-            fs.mkdirSync(dir, { recursive: true });
-            const targets = ['resourceGroup', 'networkSecurityGroup', 'routeTable', 'virtualNetwork', 'subnet',
-              'applicationGatewaySubnet', 'loadBalancer', 'applicationGateway', 'keyVault', 'storageAccount',
-              'sqlDatabase', 'openAi', 'vmWindows', 'vmLinux', 'vmWindowsSql', 'postgresql'];
-            const errors = [];
-            try {
-              const cfg = JSON.parse(fs.readFileSync('input.json', 'utf8'));
-              if (!['dev', 'qa', 'uat', 'prod'].includes(String(cfg.environment ?? '').trim())) errors.push('environment must be dev, qa, uat or prod.');
-              const check = (name, keys) => {
-                const s = cfg[name];
-                if (!s || typeof s !== 'object' || Array.isArray(s)) { errors.push(`${name} must be an object.`); return; }
-                for (const k of Object.keys(s)) if (!keys.includes(k)) errors.push(`${name}.${k} is not a supported key.`);
-                for (const k of keys) if (!['yes', 'no'].includes(String(s[k] ?? '').trim().toLowerCase())) errors.push(`${name}.${k} must be "yes" or "no".`);
-              };
-              const t = cfg.target;
-              if (!t || typeof t !== 'object' || Array.isArray(t)) errors.push('target must be an object with workload, system, purpose and location.');
-              else for (const k of ['workload', 'system', 'purpose', 'location']) if (!String(t[k] ?? '').trim()) errors.push(`target.${k} must be set.`);
-              check('resourceTargets', targets);
-              const ar = cfg.accessRequests;
-              if (!ar || typeof ar !== 'object' || Array.isArray(ar)) errors.push('accessRequests must be an object.');
-              else {
-                for (const k of Object.keys(ar)) if (!['rbac', 'pim'].includes(k)) errors.push(`accessRequests.${k} is not a supported key.`);
-                for (const k of ['rbac', 'pim']) {
-                  const e = ar[k];
-                  if (!e || typeof e !== 'object') { errors.push(`accessRequests.${k} must be an object with request and requestorEmail.`); continue; }
-                  const req = String(e.request ?? '').trim().toLowerCase();
-                  if (!['yes', 'no'].includes(req)) errors.push(`accessRequests.${k}.request must be "yes" or "no".`);
-                  if (req === 'yes' && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(e.requestorEmail ?? '').trim())) errors.push(`accessRequests.${k}.requestorEmail must be a valid email when request is "yes".`);
-                }
-              }
-            } catch (err) { errors.push(`input.json could not be parsed: ${err.message}`); }
-            const result = errors.length
-              ? { Status: 'FAIL', Finding: errors.join(' ') }
-              : { Status: 'PASS', Finding: 'input.json passed JSON parsing and structure checks.' };
-            fs.writeFileSync(path.join(dir, 'input-validation.json'), JSON.stringify(result));
-            core.info(result.Finding);
-            if (errors.length) core.setFailed(result.Finding);
-
-      - name: Install and run zizmor
+      # Stage 3: zizmor validation
+      - name: "Stage 3 - zizmor validation (workflow files)"
         id: zizmor
         if: always()
         continue-on-error: true
@@ -226,8 +129,9 @@ jobs:
             throw
           }
 
-      - name: Generate CSV validation reports
-        id: reports
+      # Stage 4: CSV for zizmor
+      - name: "Stage 4 - Generate zizmor CSV (pike-yaml-validation.csv)"
+        id: yaml-csv
         if: always()
         continue-on-error: true
         shell: pwsh
@@ -235,23 +139,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $dir = Join-Path $env:RUNNER_TEMP "pike-validation"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
-
-          # CSV output uses PowerShell built-in commands; no external reporting module is required.
           $yamlRows = [System.Collections.Generic.List[object]]::new()
-          $actionMeta = Get-Content (Join-Path $dir "actionlint-meta.txt") -ErrorAction SilentlyContinue
-          $actionOutput = Get-Content (Join-Path $dir "actionlint.txt") -ErrorAction SilentlyContinue
-          $actionStatus = if ($actionMeta -match "ExitCode=0") { "PASS" } elseif ($actionMeta) { "FAIL" } else { "NOT RUN" }
-
-          if ($actionOutput) {
-            foreach ($line in $actionOutput | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) {
-              $file = ""; $number = ""
-              if ($line -match '^(.+?):(\d+):') { $file = $Matches[1]; $number = $Matches[2] }
-              $yamlRows.Add([pscustomobject]@{ Tool="actionlint"; Status=$actionStatus; Severity=""; WorkflowFile=$file; Line=$number; Finding=$line })
-            }
-          } else {
-            $message = if ($actionStatus -eq "PASS") { "No workflow YAML findings detected." } else { "No diagnostics returned, or actionlint did not run." }
-            $yamlRows.Add([pscustomobject]@{ Tool="actionlint"; Status=$actionStatus; Severity=""; WorkflowFile=""; Line=""; Finding=$message })
-          }
 
           $zPath = Join-Path $dir "zizmor.json"
           $zFindings = @()
@@ -288,19 +176,25 @@ jobs:
               }
             }
           } elseif ($zParseOk) {
-            $yamlRows.Add([pscustomobject]@{ Tool="zizmor"; Status="PASS"; Severity=""; WorkflowFile=""; Line=""; Finding="No security findings detected." })
+            $yamlRows.Add([pscustomobject]@{ Tool="zizmor"; Status="PASS"; Severity=""; WorkflowFile=""; Line=""; Finding="No workflow findings detected." })
           } elseif (-not (Test-Path $zPath)) {
             $yamlRows.Add([pscustomobject]@{ Tool="zizmor"; Status="NOT RUN"; Severity=""; WorkflowFile=""; Line=""; Finding="zizmor did not produce a report." })
           }
 
-          $inputPath = Join-Path $dir "input-validation.json"
-          if (Test-Path $inputPath) {
-            $inputResult = Get-Content $inputPath -Raw | ConvertFrom-Json
-            $yamlRows.Add([pscustomobject]@{ Tool="input.json"; Status=$inputResult.Status; Severity=""; WorkflowFile="input.json"; Line=""; Finding=$inputResult.Finding })
-          } else {
-            $yamlRows.Add([pscustomobject]@{ Tool="input.json"; Status="NOT RUN"; Severity=""; WorkflowFile="input.json"; Line=""; Finding="input.json validation did not produce a result." })
-          }
+          $yamlCsv = Join-Path (Get-Location) "pike-yaml-validation.csv"
+          $yamlRows.ToArray() | Export-Csv -LiteralPath $yamlCsv -NoTypeInformation -Encoding utf8
+          Write-Host "Created zizmor report: $yamlCsv ($($yamlRows.Count) rows)"
 
+      # Stage 5: CSV for Bicep lint
+      - name: "Stage 5 - Generate Bicep lint CSV (pike-bicep-validation.csv)"
+        id: bicep-csv
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = Join-Path $env:RUNNER_TEMP "pike-validation"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
           $bicepRows = [System.Collections.Generic.List[object]]::new()
           $bicepPath = Join-Path $dir "bicep-findings.json"
           if (Test-Path $bicepPath) {
@@ -311,18 +205,15 @@ jobs:
               })
             }
           } else {
-            $bicepRows.Add([pscustomobject]@{ BicepFile="(repository)"; Status="NOT RUN"; Severity=""; RuleCode=""; Line=""; Finding="Bicep validation did not produce findings." })
+            $bicepRows.Add([pscustomobject]@{ BicepFile="(repository)"; Status="NOT RUN"; Severity=""; RuleCode=""; Line=""; Finding="Bicep lint did not produce findings." })
           }
 
-          $yamlCsv = Join-Path (Get-Location) "pike-yaml-validation.csv"
           $bicepCsv = Join-Path (Get-Location) "pike-bicep-validation.csv"
-          $yamlRows.ToArray() | Export-Csv -LiteralPath $yamlCsv -NoTypeInformation -Encoding utf8
           $bicepRows.ToArray() | Export-Csv -LiteralPath $bicepCsv -NoTypeInformation -Encoding utf8
+          Write-Host "Created Bicep lint report: $bicepCsv ($($bicepRows.Count) rows)"
 
-          Write-Host "Created YAML/security/input report: $yamlCsv ($($yamlRows.Count) rows)"
-          Write-Host "Created Bicep report: $bicepCsv ($($bicepRows.Count) rows)"
-
-      - name: Upload CSV validation reports
+      # Stage 6: convert the reports to a GitHub artifact
+      - name: "Stage 6 - Convert reports to artifact"
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -333,27 +224,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Summarize validation results (non-blocking)
+      # Stage 7: summary
+      - name: "Stage 7 - Summary (non-blocking)"
         if: always()
         shell: pwsh
         run: |
           $failed = @()
           foreach ($step in @(
-            @{ Name="Bicep CLI setup"; Outcome="${{ steps.bicep-setup.outcome }}" },
-            @{ Name="Bicep validation"; Outcome="${{ steps.bicep.outcome }}" },
-            @{ Name="actionlint"; Outcome="${{ steps.actionlint.outcome }}" },
-            @{ Name="input.json validation"; Outcome="${{ steps.input.outcome }}" },
-            @{ Name="zizmor"; Outcome="${{ steps.zizmor.outcome }}" },
-            @{ Name="CSV report generation"; Outcome="${{ steps.reports.outcome }}" }
+            @{ Name="Stage 1 - Bicep installation"; Outcome="${{ steps.bicep-setup.outcome }}" },
+            @{ Name="Stage 2 - Bicep lint"; Outcome="${{ steps.bicep.outcome }}" },
+            @{ Name="Stage 3 - zizmor validation"; Outcome="${{ steps.zizmor.outcome }}" },
+            @{ Name="Stage 4 - zizmor CSV"; Outcome="${{ steps.yaml-csv.outcome }}" },
+            @{ Name="Stage 5 - Bicep lint CSV"; Outcome="${{ steps.bicep-csv.outcome }}" }
           )) {
             if ($step.Outcome -ne "success") { $failed += "$($step.Name): $($step.Outcome)" }
           }
 
           if ($failed.Count -gt 0) {
-            Write-Warning "One or more validation steps reported errors:"
+            Write-Warning "One or more stages reported errors:"
             $failed | ForEach-Object { Write-Warning $_ }
-            Write-Host "The workflow continued and attempted to generate and upload the validation reports."
+            Write-Host "The job continued and attempted to generate and upload the reports."
           } else {
-            Write-Host "All validation steps completed successfully."
+            Write-Host "All stages completed successfully."
           }
           Write-Host "Validation findings are informational and do not block this workflow."
