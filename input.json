@@ -7,22 +7,22 @@
     "location": "eastus"
   },
   "resourceTargets": {
-    "resourceGroup": "yes",
-    "networkSecurityGroup": "yes",
-    "routeTable": "yes",
-    "virtualNetwork": "yes",
-    "subnet": "yes",
+    "resourceGroup": "no",
+    "networkSecurityGroup": "no",
+    "routeTable": "no",
+    "virtualNetwork": "no",
+    "subnet": "no",
     "applicationGatewaySubnet": "no",
     "loadBalancer": "no",
     "applicationGateway": "no",
     "keyVault": "no",
-    "storageAccount": "yes",
-    "sqlDatabase": "yes",
-    "openAi": "yes",
+    "storageAccount": "no",
+    "sqlDatabase": "no",
+    "openAi": "no",
     "vmWindows": "yes",
-    "vmLinux": "yes",
-    "vmWindowsSql": "yes",
-    "postgresql": "yes"
+    "vmLinux": "no",
+    "vmWindowsSql": "no",
+    "postgresql": "no"
   },
   "accessRequests": {
     "rbac": {
