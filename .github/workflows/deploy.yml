@@ -60,7 +60,7 @@ jobs:
             const ENVIRONMENTS = ['dev', 'qa', 'uat', 'prod'];
             const TARGETS = ['resourceGroup', 'networkSecurityGroup', 'routeTable', 'virtualNetwork', 'subnet',
               'applicationGatewaySubnet', 'loadBalancer', 'applicationGateway', 'keyVault', 'storageAccount',
-              'sqlDatabase', 'openAi', 'vmWindows', 'vmLinux', 'vmWindowsSql', 'postgresql'];
+              'sqlDatabase', 'openAi', 'vmWindows', 'vmLinux', 'vmWindowsSql', 'postgresql', 'appService'];
             const ACCESS = ['rbac', 'pim'];
             const errors = [];
             core.setOutput('deploy-plan', '[]');
@@ -173,6 +173,10 @@ jobs:
                 postgresql: [
                   { label: 'PostgreSQL flexible server (globally unique)', name: `psql-pike-${purpose}-${environment}-`, suffix: 6, min: 3, max: 63, re: /^[a-z0-9][a-z0-9-]*-$/, chars: 'lowercase letters, digits and hyphens; cannot start with a hyphen' },
                   { label: 'PostgreSQL delegated subnet', name: `snet-${purpose}-psql`, min: 1, max: 80, ...NET }],
+                appService: [
+                  { label: 'App Service plan', name: `asp-pike-${purpose}-${environment}`, min: 1, max: 60, ...LOWER },
+                  { label: 'App Service web app (globally unique)', name: `app-pike-${purpose}-${environment}-`, suffix: 6, min: 2, max: 60, re: /^[a-z0-9][a-z0-9-]*-$/, chars: 'lowercase letters, digits and hyphens; cannot start with a hyphen' },
+                  { label: 'App Service integration subnet', name: `snet-${purpose}-app`, min: 1, max: 80, ...NET }],
                 vmWindows: vmNames('win'),
                 vmLinux: vmNames('lnx'),
                 vmWindowsSql: vmNames('sql')
@@ -303,7 +307,16 @@ jobs:
                   skuTier: 'POSTGRESQL_TIER', storageSizeGB: 'POSTGRESQL_STORAGE_SIZE_GB', backupRetentionDays: 'POSTGRESQL_BACKUP_RETENTION_DAYS',
                   geoRedundantBackup: 'POSTGRESQL_GEO_REDUNDANT_BACKUP', highAvailabilityMode: 'POSTGRESQL_HA_MODE',
                   subnetAddressPrefix: 'POSTGRESQL_SUBNET_ADDRESS_PREFIX', privateDnsZoneName: 'POSTGRESQL_PRIVATE_DNS_ZONE_NAME', tags: 'RESOURCE_TAGS' },
-                secrets: { administratorLoginPassword: 'POSTGRESQL_ADMIN_PASSWORD' } }
+                secrets: { administratorLoginPassword: 'POSTGRESQL_ADMIN_PASSWORD' } },
+              // Creates its own delegated subnet snet-<purpose>-app for VNet integration, like PostgreSQL.
+              { key: 'appService', label: 'App Service (Web App)', short: 'app',
+                template: 'modules/appservice/appService.bicep', type: 'Microsoft.Web/sites', requires: ['virtualNetwork'],
+                values: tok('environmentName', 'workload', 'location', 'purpose'),
+                variables: { skuName: 'APP_SERVICE_PLAN_SKU', capacity: 'APP_SERVICE_PLAN_CAPACITY', zoneRedundant: 'APP_SERVICE_ZONE_REDUNDANT',
+                  linuxFxVersion: 'APP_SERVICE_RUNTIME', alwaysOn: 'APP_SERVICE_ALWAYS_ON', minTlsVersion: 'APP_SERVICE_MIN_TLS_VERSION',
+                  publicNetworkAccess: 'APP_SERVICE_PUBLIC_NETWORK_ACCESS', allowedIpRanges: 'APP_SERVICE_ALLOWED_IP_RANGES',
+                  routeAllTraffic: 'APP_SERVICE_ROUTE_ALL_TRAFFIC', subnetAddressPrefix: 'APP_SERVICE_SUBNET_ADDRESS_PREFIX',
+                  appSettings: 'APP_SERVICE_APP_SETTINGS', tags: 'RESOURCE_TAGS' } }
             ];
 
             // Self-check: every prerequisite must come earlier in the catalogue.
@@ -518,7 +531,8 @@ jobs:
               sqlDatabase: p => ({ sku: J(p.databaseSkuName), size: p.databaseSkuTier ? `${p.databaseSkuTier} / capacity ${p.databaseCapacity} / ${p.databaseMaxSizeGB} GB` : '', image: p.sqlServerVersion ? `SQL ${p.sqlServerVersion}` : '', public: J(p.publicNetworkAccess) }),
               openAi: p => ({ sku: J(p.skuName), public: J(p.publicNetworkAccess) }),
               vmWindows: vmReport, vmLinux: vmReport, vmWindowsSql: vmReport,
-              postgresql: p => ({ sku: J(p.skuName), size: p.skuTier ? `${p.skuTier} / ${p.storageSizeGB} GB` : '', image: p.version ? `PostgreSQL ${p.version}` : '', public: 'Disabled (VNet integration)' })
+              postgresql: p => ({ sku: J(p.skuName), size: p.skuTier ? `${p.skuTier} / ${p.storageSizeGB} GB` : '', image: p.version ? `PostgreSQL ${p.version}` : '', public: 'Disabled (VNet integration)' }),
+              appService: p => ({ sku: J(p.skuName), size: p.capacity !== undefined ? `${p.capacity} instance(s)${p.zoneRedundant ? ', zone-redundant' : ''}` : '', image: J(p.linuxFxVersion), public: J(p.publicNetworkAccess) })
             };
 
             const deployJob = needs.deploy;
